@@ -1,215 +1,462 @@
 # Scrying Glass Technical Documentation
 
-Scrying Glass is a single-process Python/FastAPI application with two applications in one interpreter: Admin and Client Display. They share state, sessions, a save lock, and WebSocket connections.
+This document describes the architecture in the supplied source snapshot. See
+[README](../README.md), [User Guide](User-Guide.md) and
+[Systemd Deployment](Systemd-Deployment.md). No new release version is implied.
 
 ## Source layout
 
 ```text
-scrying_glass_server.py  FastAPI apps, persistence, routes, parsing, rules
-admin_html.py             Admin document shell
-client_html.py            Client Display shell
-login_html.py             Shared login template
-static/admin.js           Admin rendering and API behavior
-static/client.js          Client rendering and WebSocket handling
-static/*.css              Browser styling
-config.example.yaml       Example configuration
+repository/
+├── scrying_glass_server.py       # Entry point, runtime context, apps and startup
+├── python/
+│   ├── __init__.py
+│   ├── scrying_glass_services.py # Service installation/binding
+│   ├── scrying_glass_service_*.py
+│   ├── scrying_glass_api_admin.py
+│   ├── scrying_glass_admin_*.py
+│   ├── scrying_glass_api_client.py
+│   ├── scrying_glass_classes.py
+│   └── ...helper modules...
+├── web_html/
+│   ├── __init__.py
+│   ├── admin_html.py            # ADMIN_HTML fragment loader
+│   ├── client_html.py
+│   └── login_html.py
+├── templates/
+│   ├── users.html              # Superadmin page, read on request
+│   └── admin/                  # 20 ordered HTML fragments
+├── static/                     # Admin/client/login CSS and browser JavaScript
+├── config.example.yaml
+├── run.sh / run.bat / run.ps1   # Launchers; use home-directory dnd environments
+├── tests/                      # Unit, JavaScript and audit checks
+└── docs/
 ```
 
-## Runtime model
+## Runtime context and services
 
-```text
-Admin browser ── HTTP ──► Admin FastAPI ── TCP 3000
-                                  │
-                                  ├── STATE / SESSIONS / SOCKETS
-                                  ├── asyncio save lock
-                                  └── state, campaigns, characters, setups, uploads
-                                  │
-Client browser ─ HTTP/WS ─► Client FastAPI ─ TCP 4000
-```
+The root server owns CONFIG, STATE, LOCK, SESSIONS, SOCKETS, storage paths and
+the two FastAPI applications. It retains the imported helpers and request-model
+names needed by API handlers and annotation resolution.
 
-Run one worker per storage directory. Multiple workers/repli­cas require external shared sessions, data, locks, and pub/sub.
+`install_services(sys.modules[__name__])` creates nine service instances and
+binds their methods onto the server module before API registration or startup
+operations. The module remains the live context; it is not a state snapshot.
 
-## Storage and ownership
-
-```text
-storage_dir/
-├── state.json
-├── campaigns.json
-├── characters/<campaign-slug>.json
-├── uploads/<uuid>.<extension>
-└── setups/<campaign-slug>/<setup-name>.json
-```
-
-| Store | Owner / purpose |
+| Module | Responsibility |
 |---|---|
-| Campaign character roster | Characters for one campaign |
-| Saved setup | Monsters, monster-only battle order, activity log, display state |
-| `state.json` | Runtime order/log/display and unsaved working monsters |
-| Uploads | Monster and background images |
+| `python/scrying_glass_service_auth.py` | SQLite account lookup, one-time initialization and live cookie authorization |
+| `python/scrying_glass_service_state.py` | Encounter normalization, lookup, public state and active setup references |
+| `python/scrying_glass_service_campaigns.py` | Campaign metadata, setup paths and activation |
+| `python/scrying_glass_service_migrations.py` | Non-destructive one-time legacy JSON import |
+| `python/scrying_glass_storage.py` | Schema-v4 account tables, normalized encounter records, backups, upgrades and CRUD |
+| `python/scrying_glass_database_transactions.py` | Mutating request serialization, rollback and post-commit broadcasting |
+| `python/scrying_glass_service_persistence.py` | Campaign rosters, setup/state loading and writes |
+| `python/scrying_glass_service_activity.py` | Battle action and direct HP-change log records |
+| `python/scrying_glass_service_images.py` | Uploaded images, remote image lookup and monster construction |
+| `python/scrying_glass_service_battle.py` | Battle order, initiative, activation and turn progression |
+| `python/scrying_glass_service_notifications.py` | Save helpers, lock handling and WebSocket broadcasting |
 
-`setup_snapshot()` removes characters and character IDs from setup battle order. Character data therefore is never duplicated into setup files.
+Services call one another through self.context. In particular, state replacement
+must assign self.context.STATE, not a local STATE variable. Services do not
+import the root server, and the API classes receive the same live context.
+The split changes ownership of code, not ownership of data.
 
-Target-aware persistence saves the correct owner after mutations:
+## API composition
+
+AdminAPI combines nine mixins from `scrying_glass_admin_<domain>.py`: pages,
+display, setups, campaigns, monsters, characters, combatants, battle and activity.
+The coordinator registers a 42-route core manifest, then six account/page routes
+and POST /logout (49 explicit Admin HTTP routes, excluding framework-generated
+docs/OpenAPI routes and static mounts).
+Mixin files define handlers; they do not register routes independently.
+ClientAPI registers seven HTTP routes (including POST /logout) and one WebSocket route.
+
+Handler annotations are resolved with get_type_hints using vars(context), so
+FastAPIRequest, UploadFile, WebSocket, Response and request models must exist
+in the root server namespace before constructing the API objects. Protected
+admin routes attach Depends(context.require(...)) at registration time.
+
+## Package imports
+
+The root server uses absolute imports:
 
 ```python
-async def combatants_changed(*, monsters=False, characters=False):
-    async with LOCK:
-        if monsters:
-            save_active_setup_monsters()
-        if characters:
-            save_active_campaign_characters()
-        save_state()
-    await broadcast()
+from python.scrying_glass_services import install_services
+from python.scrying_glass_api_admin import AdminAPI
+from python.scrying_glass_api_client import ClientAPI
+from web_html.admin_html import ADMIN_HTML
 ```
 
-A stale or absent active setup does not get recreated silently. Working monsters remain unsaved runtime state until an explicit setup save.
-
-## Authentication
-
-| App | Cookie |
-|---|---|
-| Admin | `scrying_glass_admin_session` |
-| Client Display | `scrying_glass_client_session` |
-
-Sessions are in memory and disappear on process restart. Admin mutations require an Admin session. Client login accepts client/admin users. Passwords may be plaintext or use `scrypt$<salt_hex>$<digest_hex>`.
-
-## Core state
-
-A Monster contains fields including:
-
-```json
-{
-  "id": "uuid-hex",
-  "name": "Mimic 1",
-  "monster_species": "Mimic",
-  "ac": 12,
-  "hp": 58,
-  "max_hp": 58,
-  "original_hp": 58,
-  "image_url": "/media/example.png",
-  "initiative": null,
-  "original_initiative": null,
-  "show_ac": false,
-  "show_hp": false,
-  "show_initiative": false
-}
-```
-
-Older `monster_type` records are normalized to `monster_species` on load.
-
-## Manual monster API
-
-`POST /api/monsters` uses multipart form data:
-
-| Field | Meaning |
-|---|---|
-| `name` | Encounter/display name |
-| `monster_species` | Canonical lookup name/type |
-| `ac` | Armor Class |
-| `hprangestart` | Required fixed/range/dice HP input |
-| `hprangeend` | Optional numeric range end |
-| `quantity` | 1–50 copies |
-| `color` | Display color |
-| `image` | Optional image upload |
-
-The Admin success path uses `request()`, resets the form, calls `await load()`, and sends an Add monster pane notification. Omitting `load()` leaves the Admin list stale despite successful server persistence.
-
-## HP parser and generation
-
-Accepted modes:
-
-| Start | End | Result |
-|---|---|---|
-| `17` | blank | fixed HP |
-| `10` | `20` | inclusive random integer per monster |
-| `3d8+9` | blank | independent dice roll per monster |
-
-Dice grammar supports case-insensitive `d`, optional spaces around modifier operators, and multi-digit sides:
-
-```text
-3d8+9
-3d8 + 9
-2d10+4
-1d20
-1d100-10
-```
-
-Server limits: dice count <= 100, die sides <= 1000, modifier absolute value <= 100000. Dice count must be positive and die sides at least 2. Dice mode requires empty `hprangeend`. Numeric inputs must be non-negative whole numbers and start may not exceed end.
-
-Every produced HP total initializes `hp`, `max_hp`, and `original_hp`. Dice notation itself is not persisted; reset uses the stored original result.
-
-## D&D Beyond lookup
-
-`display.dndbeyond_image_lookup` gates optional D&D Beyond lookup.
-
-### Candidate selection
-
-The server searches using canonical `monster_species`, retains exact normalized names from the established anchor matcher, and computes preference from the complete matching anchor:
+Sibling imports inside python use relative names, for example:
 
 ```python
-is_legacy = "legacy" in result.group(0).casefold()
-candidates.sort(key=lambda candidate: not candidate[0])
+from .scrying_glass_service_auth import AuthService
+from .scrying_glass_admin_pages import AdminPagesMixin
 ```
 
-Legacy-marked exact candidates are fetched first, then current exact candidates. Lookup failures are caught and must not block manual creation.
+The initialization helper imports the separate HTML package absolutely:
 
-### Stat suggestions
-
-`GET /api/dndbeyond/monster-stats?species=...` is read-only and never mutates `STATE`. It returns an exact candidate's AC and HP suggestion when available. D&D Beyond stat markup provides an average and sometimes a dice expression:
-
-```html
-<span class="mon-stat-block__attribute-label">Hit Points</span>
-<span class="mon-stat-block__attribute-data-value">58</span>
-<span class="mon-stat-block__attribute-data-extra">(9d8 + 18)</span>
+```python
+from web_html.login_html import LOGIN
 ```
 
-The dice expression is preferred and normalized to `9d8+18`; average HP is fallback.
+Standard-library and third-party imports are unchanged. Do not import a module
+both as a bare name and as python.<name>; keep one consistent identity.
+Do not add package directories to sys.path as a substitute for package imports.
 
-The Admin species listener debounces lookup, uses the existing Add monster notification area, fills blank AC/HP fields by default, and honors the overwrite checkbox. A returned dice expression fills `hprangestart` and clears `hprangeend`.
+## HTML and browser assets
 
-### Image lookup
+web_html/admin_html.py exports ADMIN_HTML by concatenating 20 UTF-8 files in an
+explicit order. With root templates/admin, its path is:
 
-Uploads take precedence. Without an upload, exact candidates are checked for the dedicated `<img class="monster-image">`, accepting either attribute order and normalizing relative/protocol-relative URLs. Do not use generic `og:image` metadata.
-
-## Images and color previews
-
-The dynamic edit form shows existing monster images using a thumbnail constrained to 300px width/height. A selected replacement file is previewed with `URL.createObjectURL()` and persists only after multipart `POST /api/monsters/{id}/edit` succeeds.
-
-Native color picker internals are browser-managed. The Admin therefore renders adjacent color-preview dots using the same marker visual language as combatant rows. Static and dynamic color inputs update their preview dots on both `input` and `change`; dots are display-only and are not API fields.
-
-## Client rendering
-
-Client Display fetches initial state then accepts `/ws` state messages. Active living monsters become cards; visible combatants populate the initiative bar. AC/HP/initiative card fields are separate flags.
-
-Initiative card text appears only when both are true:
-
-```js
-monster.show_initiative && monster.initiative !== null
+```python
+_TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "templates" / "admin"
 ```
 
-The Admin **Init on** toggle changes only the display flag. It does not set initiative, so blank/null initiative is intentionally not rendered.
+Fragments cover document framing, pane and battle controls, four input panes,
+two display panes, the activity log and nine dialogs. They are partial markup,
+not independent documents. The monster-display fragment closes the main element.
+Fragment contents are trusted local files. Missing fragments fail during import.
+HTML loads once; restart after edits. This is not a Jinja template system.
 
-## Important routes
+Client and login HTML remain in web_html modules. CSS/JavaScript are served
+from root static/. Keep assets, markup IDs and browser handlers synchronized.
+Do not publicly mount templates merely to assemble the page.
 
-| Method | Path | Purpose |
+## Startup and execution
+
+1. Import packages, helpers, models and HTML.
+2. Create runtime state/context and bind services.
+3. Construct Admin/Client apps and register routes.
+4. Under the main guard, parse CLI arguments and load YAML/JSON configuration.
+5. Apply overrides and resolve storage/static paths.
+6. Create uploads, open schema-v4 SQLite and upgrade old schemas if present.
+7. Initialize database accounts once, then transactionally import original JSON when needed.
+8. Load state and the active campaign's authoritative character roster.
+9. Clean order, save state, mount assets/media and start both Uvicorn servers.
+
+Launch the root script directly. An external uvicorn module:app command imports
+the module but skips steps under the main guard. One process shares state,
+sessions, sockets and a lock; multiple workers or replicas are unsupported
+without an external state/session store and update synchronization.
+
+## Configuration
+
+```yaml
+network:
+  bind: "0.0.0.0"
+  admin_port: 3000
+  client_port: 4000
+
+storage_dir: "./scrying-glass-data"
+
+
+display:
+  background: "#080b14"
+  entry_direction: "from_bottom"
+  exit_direction: "to_bottom"
+  monster_width_percent: 45
+  dndbeyond_image_lookup: true
+```
+
+CLI overrides are --config, --bind, --admin-port, --client-port and --storage-dir.
+Configuration is merged with defaults. Relative storage_dir is resolved from
+the working directory; HTML/static paths are relative to their source files.
+Use absolute storage/configuration paths for a service deployment.
+
+The configured display.background is the initial/fallback background. Working
+and saved encounters carry their own display.background. dndbeyond_image_lookup
+also gates optional monster stat suggestions. Remote failures do not block
+manual creation. Only legacy `security.users` accepts plaintext or scrypt$<salt_hex>$<digest_hex>
+passwords as a one-time import. Current accounts store salted hashes in SQLite;
+manage them through `/users`, not configuration.
+
+## Persistence
+
+Structured data lives in `storage_dir/scrying-glass.sqlite3`, now schema version 4.
+The database stores individual values in typed columns and lists in ID-bearing child
+rows; it does not store serialized JSON payloads. Uploaded images remain under
+`storage_dir/uploads/`, and configuration remains a YAML/JSON file. JSON API responses
+and in-memory dictionaries are unchanged as formats; JSON is not a database storage format.
+
+Campaigns and battle setups have stable integer database IDs. Campaign renames update
+one campaign row, without rewriting characters, setups or runtime references. Campaign
+IDs are represented as decimal strings in API/form values. The admin frontend uses id,
+not slug, for campaign selection. Existing monster/character combatant IDs remain intact.
+
+Upgrades from slug-based SQLite v1 and campaign-ID SQLite v2 are backed up and converted
+to normalized v3, then upgraded separately to v4 account tables.
+Existing v3 databases are backed up before the account-table upgrade. Existing v2
+campaign IDs are retained. Original JSON installations
+are imported into the current v4 database without modifying source files. See
+[SQLite migration instructions](SQLite-Migration.md) and [database schema](Database-Schema.sql).
+
+Stop the application before backing up the entire storage directory plus configuration.
+Keep matching pre-upgrade code and data for rollback. Archived JSON files are not updated
+after import. Use one application process per data directory. sqlite3 is supplied by
+Python, not pip; the launchers check its availability before starting.
+
+### Relational model
+
+- campaigns: integer id; name, description, creation and last-used setup columns.
+- battle_setups: stable id, campaign_id, name, encounter_id and modification time.
+- character_rosters: campaign-owned roster identity, including an explicit empty roster.
+- characters: one record per campaign character; database id, combatant_id, position and attributes.
+- encounters: scalar settings for saved and runtime encounters, including display/round/turn fields.
+- monsters: one record per encounter monster; database id, combatant_id, position and attributes.
+- ordered_combatants: one row per battle-order/successor entry, with id, kind and position.
+- activity_log_entries: one record per log entry, with id, original event_id, position and scalar fields.
+- users: integer id, case-sensitive unique username, role and salted password_hash.
+- account_migration: singleton completion marker preventing repeated config-account import.
+- application_state: singleton id=1, active campaign/runtime encounter and import status/counts.
+- migration_runs, migration_campaign_maps, legacy_campaign_maps: historical mapping/upgrade rows.
+
+See Database-Schema.sql for the complete generated CREATE statements. Typed attributes
+extension tables store scalar extra properties and field-presence markers as individual
+records. These preserve absent-versus-null semantics and compatible extra scalar fields;
+they are not JSON blobs or serialized object trees. Unknown nested extras, unsupported
+state/display fields and duplicate supplied IDs cause transaction rollback rather than
+silent data loss. Missing legacy combatant/log IDs are generated once during import.
+
+Main character/monster properties (HP, AC, initiative, names, visibility, status, images,
+etc.) have named columns. Original combatant IDs remain separate from integer storage
+record IDs. Record IDs survive edits/reordering through UPSERT by owner and logical ID.
+List order uses position, never the record ID. Duplicate ordered references use an
+occurrence index so every original list item can survive conversion as a distinct record.
+Historical log actor/target and ordered combatant IDs are text references, not foreign
+keys into one live combatant table: logs must survive combatant deletion and characters
+and monsters occupy separate tables. Ownership relationships do have enforced foreign keys.
+
+Setup and runtime scalar/list records belong to an encounter. Characters remain campaign-
+owned and are loaded from the roster. Saved setups remain authoritative for their monsters;
+unsaved runtime monsters have their own encounter records. Active and last-used setups
+are database-ID references, rebuilt as campaign/name references for the existing service
+interface. Setup rename/move preserves its database ID; copy allocates new record IDs.
+
+The campaign API returns id instead of slug. Campaign route parameters, setup request
+campaign/from_campaign and move_to query values carry decimal ID strings. Runtime
+active_setup is {"campaign_id":"12","name":"fight"}. Hard-refresh admin.js after deployment.
+
+### Transactions and migration
+
+The existing mutation wrapper serializes mutating requests, rolls back SQL and in-memory
+STATE on failure, and defers broadcasting until commit. Nested SQLite transactions use SAVEPOINT/RELEASE; failure rolls back the nested
+unit, and an outer failure still rolls back the complete request. One connection is owned by the event-loop thread. Media
+uploads remain outside database rollback; failed uploads/mutations can leave orphaned files.
+
+Schema-v1/v2 upgrades are backed up then rebuilt in one transaction, retaining v2 campaign
+IDs, combatant/event IDs, order, timestamps, rosters, activity records and runtime settings.
+Original JSON is read only by the one-time importer and old-schema migration. Database
+writes do not serialize JSON. Normal domain startup validation follows a committed schema
+upgrade; if it subsequently fails, use the pre-upgrade backup and matching old code to revert.
+
+## Campaign lifecycle and migration
+
+Campaigns use immutable integer IDs. Their names are editable and must be unique under
+case-insensitive application checks. New campaigns get an empty default setup and roster.
+Setup names still use normalized lowercase names capped at 80 characters, unique per campaign.
+Last-used setup selection uses its ID reference, otherwise the newest stored modification time.
+
+The original JSON importer discovers registry/folder campaigns, assigns IDs, imports loose
+setups into Default with collision suffixes, seeds absent rosters and leaves every source file
+untouched. Existing ID-based databases retain their campaign IDs. Normalized schema-v4 startup
+is idempotent. Slugs persist only in historical migration mapping rows, not as live identifiers.
+
+Deleting the last campaign is prohibited. Campaign deletion with setups requires move_to or
+delete_setups. Setup deletion opens the next alphabetically, wrapping, or creates empty Default.
+
+## Authentication and role-specific pages
+
+Accounts live in SQLite. First initialization imports legacy `security.users` once,
+promotes the first admin if needed, or generates and prints a bootstrap superadmin
+password. See [User Management](User-Management.md) for validation and recovery.
+
+Admin and Client cookies are `scrying_glass_admin_session` and
+`scrying_glass_client_session`. Tokens are in memory; restart clears sessions.
+Authorization re-reads database users and roles. Admin APIs accept admin/superadmin;
+user APIs require superadmin; Client accepts all three roles. Admin `/` serves battle
+HTML only to admins and redirects superadmins to `/users`. Superadmin login likewise
+lands on `/users`; there is no separate battle-HTML route for that role.
+
+Both apps provide POST-only `/logout`: revoke the supplied interface token, expire
+its cookie and legacy cookies, return 303 to `/login`, and close matching display
+sockets on Client logout. The other interface session remains valid. Account edits
+or deletion invalidate all sessions/sockets for that username. Session pages and
+API responses receive `Cache-Control: no-store`.
+
+Cookies use HttpOnly, SameSite=lax and secure=False. Protected browser mutations
+reject mismatched Origin or Sec-Fetch-Site=cross-site; requests without these headers
+are not rejected by that check alone. Display WebSockets reject mismatched Origin
+when supplied. These checks do not replace authentication or network restrictions.
+Configure HTTPS/proxy origin handling correctly before remote access. Login POSTs
+do not use the protected-mutation same-origin dependency. `/static` and `/media`
+are static mounts without session dependencies.
+
+## Admin route inventory
+
+| Method | Path | Handler | Admin authentication |
+|---|---|---|---|
+| GET | `/login` | `admin_login_get` | Login/page handling |
+| POST | `/login` | `admin_login_post` | Login/page handling |
+| GET | `/` | `admin_home` | Login/page handling |
+| GET | `/api/state` | `admin_get_state` | Required |
+| GET | `/api/dndbeyond/monster-stats` | `dndbeyond_monster_stats` | Required |
+| POST | `/api/display/battle-order-font` | `adjust_battle_order_font` | Required |
+| PATCH | `/api/display/background` | `update_display_background` | Required |
+| POST | `/api/display/background-image` | `upload_display_background_image` | Required |
+| GET | `/api/setups` | `get_setups` | Required |
+| GET | `/api/campaigns` | `get_campaigns` | Required |
+| POST | `/api/campaigns` | `create_campaign` | Required |
+| PATCH | `/api/campaigns/{campaign_id}` | `update_campaign` | Required |
+| DELETE | `/api/campaigns/{campaign_id}` | `delete_campaign` | Required |
+| POST | `/api/campaigns/{campaign_id}/activate` | `activate_campaign` | Required |
+| POST | `/api/campaigns/{campaign_id}/setups` | `add_setup_to_campaign` | Required |
+| POST | `/api/setups/new` | `new_setup` | Required |
+| POST | `/api/setups/save` | `save_setup` | Required |
+| POST | `/api/setups/load` | `load_setup` | Required |
+| POST | `/api/setups/rename` | `rename_setup` | Required |
+| DELETE | `/api/setups/{name}` | `delete_setup` | Required |
+| POST | `/api/setups/import` | `import_setup` | Required |
+| POST | `/api/monsters/roll-initiative` | `roll_monster_initiative` | Required |
+| POST | `/api/monsters` | `create_monster` | Required |
+| POST | `/api/monsters/import` | `import_monster` | Required |
+| POST | `/api/monsters/import-csv` | `import_monsters_csv` | Required |
+| POST | `/api/characters/import-csv` | `import_characters_csv` | Required |
+| POST | `/api/monsters/{ident}/edit` | `edit_monster` | Required |
+| PATCH | `/api/monsters/{ident}` | `update_monster` | Required |
+| POST | `/api/characters` | `create_character` | Required |
+| PATCH | `/api/characters/{ident}` | `update_character` | Required |
+| DELETE | `/api/combatants/{ident}` | `delete_combatant` | Required |
+| POST | `/api/combatants/{ident}/reset` | `reset_one_combatant` | Required |
+| POST | `/api/characters/bulk` | `bulk_characters` | Required |
+| POST | `/api/monsters/bulk` | `bulk_monsters` | Required |
+| POST | `/api/battle/end` | `battle_end` | Required |
+| POST | `/api/battle/reset-all` | `reset_all` | Required |
+| POST | `/api/battle/start` | `battle_start` | Required |
+| POST | `/api/battle/next` | `battle_next` | Required |
+| POST | `/api/battle/actions` | `apply_battle_actions` | Required |
+| GET | `/api/activity-log.json` | `export_activity_log_json` | Required |
+| GET | `/api/activity-log.csv` | `export_activity_log_csv` | Required |
+| POST | `/api/activity-log/clear` | `clear_activity_log` | Required |
+
+Additional Admin routes:
+
+| Method | Path | Access |
 |---|---|---|
-| GET | `/api/state` | Authenticated current state |
-| GET | `/api/dndbeyond/monster-stats` | Non-persistent D&D Beyond AC/HP suggestion |
-| POST | `/api/monsters` | Create manual monsters |
-| POST | `/api/monsters/import` | Import `.monster` JSON |
-| POST | `/api/monsters/import-csv` | Import Monster CSV |
-| POST | `/api/monsters/{id}/edit` | Edit Monster; optional image |
-| PATCH | `/api/monsters/{id}` | Partial Monster update / HP delta |
-| POST | `/api/monsters/bulk` | Bulk Monster action |
-| POST | `/api/characters` | Create Character |
-| PATCH | `/api/characters/{id}` | Partial Character update |
-| POST | `/api/characters/bulk` | Bulk Character action |
-| POST | `/api/setups/save` | Save working setup |
-| POST | `/api/setups/load` | Load setup |
-| POST | `/api/battle/start` | Start validated order |
-| POST | `/api/battle/next` | Advance turn |
-| POST | `/api/battle/actions` | Apply current-turn actions |
+| GET | `/api/me` | admin or superadmin |
+| GET | `/users` | superadmin; unauthenticated users redirect to login |
+| GET | `/api/users` | superadmin |
+| POST | `/api/users` | superadmin; creates account, returns 201 |
+| PATCH | `/api/users/{user_id}` | superadmin |
+| DELETE | `/api/users/{user_id}` | superadmin |
+| POST | `/logout` | Revokes supplied interface session; idempotent |
 
-## Operations
+Client routes are GET / (login/display redirect), GET/POST /login, GET /display,
+authenticated GET /api/state, POST /logout, and authenticated WebSocket /ws.
+Both apps mount /static and /media during direct-script initialization.
 
-Static HTML/JS/CSS and Python must be deployed as a matching set. Hard-refresh Admin and Client browsers after static changes. Use HTTPS/proxy/VPN restrictions for remote access; sessions are process-local and cookies currently require deployment-specific TLS hardening before public exposure.
+## Request contracts
+
+- Campaign create/update use name/description; create may activate the campaign.
+- Setup save/load use name and optional campaign. Rename adds new_name.
+- Setup import requires kind="monsters"; characters cannot be imported from setups.
+- Monster creation is multipart: name, monster_species, ac, hprangestart,
+  optional hprangeend, color, quantity (1..50) and optional image.
+- Monster/character CSV upload uses csv_file; .monster upload uses monster_file.
+- Bulk actions use {action, ids}; monster actions include join/leave battle,
+  ally flags, stat visibility, reset and remove. Character actions include
+  join/leave battle, reset and remove.
+- Battle start supplies order; actions supply actor_id and action rows with
+  target_id, action and an amount for damage/heal only.
+- Viewer font updates use {direction: "increase"|"decrease"}; default 16 px,
+  steps of 2 px, clamped to 12..40. Changes persist in runtime display state;
+  setup snapshots also carry the display settings when saved.
+- Background updates use {background}; background-image uploads use image.
+
+CSV is UTF-8 (BOM accepted), has a header and at least one nonblank data row.
+Monster columns require name, monster_species (or type), ac and hp; character
+CSV requires name. Blank IDs receive generated UUIDs. Duplicate/conflicting
+IDs are rejected. Boolean values support true/false, yes/no, y/n, on/off, 1/0.
+The .monster parser reads compatible JSON name/type/AC/HP fields.
+
+## Combat, logs and synchronization
+
+Battle start validates every active living combatant appears exactly once in
+order. Individual activation during battle can insert a combatant by initiative;
+equal initiatives follow existing equals. Turn advancement filters eligibility,
+adds omitted eligible IDs, cycles through order and clears turns if none remain.
+Bulk and individual handlers retain their existing distinct behavior.
+
+Actions validate all rows before applying them. Actor must be active, alive and
+in turn; targets must be active. Damage/buff/debuff require living targets;
+heal may revive a dead target and reinsert it into battle order. Damage/heal require positive amounts;
+buff/debuff are logged without HP changes or amounts. At HTTP registration, the mutation wrapper additionally serializes requests,
+opens a database transaction and restores in-memory STATE on failure.
+Direct HP deltas are also logged; without a current actor the log uses System.
+
+Battle round starts at 1, increments on turn-order wrap and clears to 0 on End,
+Reset All or no eligible combatants. Remembered successors preserve the next-turn
+and round boundary when the current combatant disappears. Runtime persistence
+stores an authoritative active_turn_id, restoring it only for an existing active
+living combatant; conflicting legacy turns are cleared with a warning.
+
+WebSockets receive JSON {"type":"state","state":...} using `display_state()`,
+not the full Admin `public_state()`. Client `/api/state` uses the same filtered
+projection. It includes active monsters and active visible characters, display
+settings, battle round, filtered battle_order and display_order. Character stats
+are omitted; monster AC/HP/max HP appear only when enabled, and hidden initiative
+is null. Activity logs and setup references are not sent. display_order appends
+visible participants missing from battle_order using server-side initiative sorting;
+ordering can therefore reveal relative initiative even without numeric values.
+
+Broadcasts serialize snapshots under a separate broadcast lock, send concurrently
+and drop failed/stalled sockets (2 s send timeout; 0.5 s cleanup timeout). Initial
+socket state uses the operation/broadcast locks and rechecks the session before
+registration. The browser reloads after approximately 1.5 s on disconnect/error.
+
+Protected core Admin mutations run under the operation lock and an outer SQLite
+transaction; failure restores STATE and broadcasts occur only after commit. Most
+protected core reads and Client state reads share that operation lock and return
+detached dict/list snapshots. The D&D stat suggestion endpoint instead runs remote
+lookup in a worker thread outside this lock. User mutations are serialized and use
+their own SQLite transactions. This is not optimistic conflict detection: two admins
+can still overwrite one another's intended edits. File uploads are outside SQL rollback.
+
+Clearing the activity log clears runtime and the associated saved setup's log without
+saving unrelated encounter edits. CSV exports prefix formula-like string values with
+an apostrophe for spreadsheet safety; JSON export preserves the original strings.
+
+## Development checks
+
+Run `python -m unittest discover -s tests -v` with application dependencies installed.
+Optional JavaScript checks: `node --check static/admin.js`, `node --check static/client.js`,
+`node --check static/users.js`, and `node tests/test_campaign_ids.js`.
+
+```bash
+.venv/bin/python -m compileall -q scrying_glass_server.py python web_html
+.venv/bin/python -c "from web_html.admin_html import ADMIN_HTML; print('HTML loaded:', len(ADMIN_HTML), 'characters')"
+.venv/bin/python -c "import scrying_glass_server; print('Server import passed')"
+```
+
+Import checking requires the virtual environment and all fragment files.
+After structural changes, test both logins, all campaign/setup transitions,
+CSV/.monster imports, individual/bulk controls, battle actions, log exports,
+WebSocket updates, backgrounds and restart persistence. AST/syntax checks do
+not replace full runtime and browser tests.
+
+## Limitations and troubleshooting
+
+| Symptom | Investigation |
+|---|---|
+| Missing uvicorn/FastAPI | Use .venv/bin/python; inspect packages in that interpreter |
+| Missing local module | Check package prefixes, sibling relative imports and deployed files |
+| Missing HTML fragment | Check root templates/admin and loader parent.parent path |
+| Old UI | Restart for HTML edits, then hard-refresh CSS/JavaScript |
+| Missing campaign characters | Query characters through character_rosters and campaign_id |
+| Unsuccessful D&D lookup | Upload image/input stats manually; inspect local imports/parser return arity |
+| Permission error | Check writable storage_dir and readable package/assets/config |
+
+Uploads are extension-checked, not comprehensively content-validated. They are
+not automatically garbage-collected. Sessions are not durable; there is no
+built-in rate limiting or distributed synchronization. Deletion is permanent.
