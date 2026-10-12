@@ -1,78 +1,85 @@
 # Scrying Glass Wiki
 
-Welcome to the Scrying Glass documentation hub. Scrying Glass is a self-hosted tabletop encounter manager with a game-master battle interface and a separate live player display.
+Welcome to the Scrying Glass documentation hub. Use this index to reach every documentation file in the supplied source snapshot, including the encounter-feature guides and SQL reference.
+
+Documentation baseline: `features/development`, commit `4f401b4adfca92e9c9599aea8924c14efb49aea4`. Application version labels and SQLite schema versions are separate; the current source initializes schema v6.
 
 ## Start here
 
-- [Project README](https://github.com/dajomas/scrying-glass#readme) — project overview, requirements, installation, configuration and launch instructions.
-- [User Guide](User-Guide) — prepare campaigns and characters, manage battle setups, import monsters and run encounters.
-- [User Management](User-Management) — first login, account roles, password changes and account administration.
+1. Read [Project overview and installation](ReadMe) for requirements, configuration and startup.
+2. Complete first-login setup using [User Management](User-Management).
+3. Follow the [User Guide](User-Guide) to prepare and run an encounter.
+4. For a managed Linux installation, follow [Systemd Deployment](Systemd-Deployment).
 
-For a new installation, start with the README, complete account setup using User Management, then follow the User Guide for your first encounter.
+## Core guides
 
-## Documentation index
+These pages are included in this wiki archive. Links use the exact wiki page names, including `ReadMe`.
 
-| Documentation | What it covers | Intended audience |
-|---|---|---|
-| [Project README](https://github.com/dajomas/scrying-glass#readme) | Features, requirements, installation, configuration, launchers and a quick encounter workflow | Everyone |
-| [User Guide](User-Guide) | Campaigns, character rosters, battle setups, monster and CSV imports, combat, activity logs and player-display controls | Game masters and players |
-| [User Management](User-Management) | Bootstrap credentials, client/admin/superadmin roles, one-time legacy account import, user management, logout and offline account recovery | Administrators |
-| [Systemd Deployment](Systemd-Deployment) | Dedicated Linux service account, installation layout, configuration, service unit, first startup, upgrades, backups and troubleshooting | Linux operators |
-| [SQLite Migration](SQLite-Migration) | Legacy JSON and SQLite upgrade paths, schema v4, migration backups, validation and rollback | Operators upgrading an installation |
-| [Technical Documentation](Technical-Documentation) | Source layout, runtime services, APIs, persistence, transactions, authentication, filtered display state, synchronization and development checks | Developers and technical operators |
-| [Database Schema](https://github.com/dajomas/scrying-glass/blob/HEAD/docs/Database-Schema.sql) | SQL reference for the current database tables and triggers; not a manual migration script | Developers and database administrators |
+| Documentation | Coverage |
+|---|---|
+| [Project overview and installation](ReadMe) | Requirements, configuration, launchers and quick start |
+| [User Guide](User-Guide) | Campaigns, rosters, setups, imports, battle actions and reactions |
+| [User Management](User-Management) | First login, roles, accounts, logout and recovery |
+| [Systemd Deployment](Systemd-Deployment) | Linux service installation, upgrades, backups and troubleshooting |
+| [SQLite Migration](SQLite-Migration) | Schema upgrades, normalized storage, migration backups and rollback |
+| [Technical Documentation](Technical-Documentation) | Architecture, services, APIs, transactions, security and development checks |
 
-## Installation and operations
+## Encounter, interface and reference documentation
 
-### Install a new server
+These files are not included as pages in the supplied wiki archive. The links therefore open their source-repository counterparts on `features/development`, rather than pointing to nonexistent wiki pages.
 
-1. Follow the [README installation instructions](https://github.com/dajomas/scrying-glass#readme).
-2. Use [User Management](User-Management) to complete first-login setup and create the required accounts.
-3. Follow [Systemd Deployment](Systemd-Deployment) if the application should run as a managed Linux service.
-4. Open the [User Guide](User-Guide) to prepare your first campaign and encounter.
+| Documentation | Coverage |
+|---|---|
+| [Encounter Features](https://github.com/dajomas/scrying-glass/blob/features/development/docs/Encounter-Features.md) | Temporary HP, health states, effects, concentration, undo, checkpoints and campaign bundles |
+| [Damage and Death Saves](https://github.com/dajomas/scrying-glass/blob/features/development/docs/Corrected-Damage-Logic.md) | Damage resolution, critical hits, death saves, capped healing and turn eligibility |
+| [Lair Actions](https://github.com/dajomas/scrying-glass/blob/features/development/docs/Lair-Actions.md) | Initiative-20 lairs, batched damage and conditions, ordering and persistence |
+| [Display Connection Stability](https://github.com/dajomas/scrying-glass/blob/features/development/docs/Display-Connection-Stability.md) | Heartbeats, revisions, acknowledgements and in-place reconnection |
+| [Encounter Activity Logging](https://github.com/dajomas/scrying-glass/blob/features/development/docs/Encounter-Logging-Fix.md) | Readable event details, concentration/effect logging and exports |
+| [Encounter Tools Layout](https://github.com/dajomas/scrying-glass/blob/features/development/docs/Encounter-Tools-Layout.md) | Health, conditions and checkpoint panels and responsive layout |
+| [Encounter Tools Visibility and Client Campaign Label](https://github.com/dajomas/scrying-glass/blob/features/development/docs/Encounter-Visibility-and-Client-Campaign.md) | Automatic battle visibility, manual toggles and player campaign labels |
+| [Bulk Selection Shortcuts](https://github.com/dajomas/scrying-glass/blob/features/development/docs/Bulk-Select-All-Buttons.md) | Select all, Unselect all and Select dead behavior |
+| [Campaign Backups Placement](https://github.com/dajomas/scrying-glass/blob/features/development/docs/Campaign-Backups-Placement.md) | Campaign Setup backup panel, export/import and visibility |
+| [Database Schema](https://github.com/dajomas/scrying-glass/blob/features/development/docs/Database-Schema.sql) | SQL table and trigger reference; not a manual migration script |
 
-### Upgrade an existing server
+## Find documentation by task
 
-1. Review [SQLite Migration](SQLite-Migration) before starting updated code against existing data.
-2. Follow the backup and deployment procedure in [Systemd Deployment](Systemd-Deployment).
-3. Check [User Management](User-Management) for one-time account import and role changes.
-4. Use the validation steps in [Technical Documentation](Technical-Documentation) and test the encounter workflow in the [User Guide](User-Guide).
+### Installation, upgrades and recovery
 
-## Running encounters
+- Installation and configuration: [Project overview](ReadMe).
+- Accounts and role-specific access: [User Management](User-Management).
+- Service deployment and full-instance backups: [Systemd Deployment](Systemd-Deployment).
+- Database upgrades and rollback: [SQLite Migration](SQLite-Migration).
+- Encounter undo, checkpoints and portable campaign backups: [Encounter Features](https://github.com/dajomas/scrying-glass/blob/features/development/docs/Encounter-Features.md).
 
-Use the [User Guide](User-Guide) for the complete workflow:
+A portable campaign bundle is not a full-instance backup. For disaster recovery, preserve matching code, configuration, the database and uploaded media. Follow the shutdown and backup procedure in the operations guides.
 
-- Create or select a campaign and maintain its character roster.
-- Create, save, load, copy or move battle setups.
-- Add monsters manually or import compatible files.
-- Set initiative, resolve ties and manage battle turns and rounds.
-- Apply damage, healing and descriptive buff/debuff actions.
-- Customize the player display background and battle-order text size.
-- Review, export or clear the activity log.
+### Running encounters
 
-## Accounts and access
+- Campaigns, characters, monster imports, setup switching and combat: [User Guide](User-Guide).
+- Temporary HP, life states, conditions and concentration: [Encounter Features](https://github.com/dajomas/scrying-glass/blob/features/development/docs/Encounter-Features.md).
+- Damage, critical hits, death saves and healing: [Damage and Death Saves](https://github.com/dajomas/scrying-glass/blob/features/development/docs/Corrected-Damage-Logic.md).
+- Environmental turns and lair actions: [Lair Actions](https://github.com/dajomas/scrying-glass/blob/features/development/docs/Lair-Actions.md).
+- Bulk selection: [Bulk Selection Shortcuts](https://github.com/dajomas/scrying-glass/blob/features/development/docs/Bulk-Select-All-Buttons.md).
+- Audit details and exports: [Encounter Activity Logging](https://github.com/dajomas/scrying-glass/blob/features/development/docs/Encounter-Logging-Fix.md).
 
-See [User Management](User-Management) for the full permissions and recovery procedures.
+### Player display and interface
 
-- `client`: access to the player display.
-- `admin`: access to the battle interface and battle APIs, plus the player display.
-- `superadmin`: user management and battle API authorization, plus the player display. The Admin root page redirects this role to `/users`; use an `admin` account for interactive battle administration.
+- Connection status and reconnect troubleshooting: [Display Connection Stability](https://github.com/dajomas/scrying-glass/blob/features/development/docs/Display-Connection-Stability.md).
+- Encounter tools panels: [Encounter Tools Layout](https://github.com/dajomas/scrying-glass/blob/features/development/docs/Encounter-Tools-Layout.md).
+- Battle-driven visibility and campaign labels: [Encounter Visibility](https://github.com/dajomas/scrying-glass/blob/features/development/docs/Encounter-Visibility-and-Client-Campaign.md).
+- Campaign export/import panel location: [Campaign Backups Placement](https://github.com/dajomas/scrying-glass/blob/features/development/docs/Campaign-Backups-Placement.md).
 
-On a fresh installation, bootstrap superadmin credentials are printed once at first account initialization. Current accounts live in SQLite; `security.users` is a one-time legacy migration input, not the ongoing account store.
+### Development and database reference
 
-## Architecture and data
+- Modules, route contracts, persistence, security and checks: [Technical Documentation](Technical-Documentation).
+- Table and trigger definitions: [Database Schema](https://github.com/dajomas/scrying-glass/blob/features/development/docs/Database-Schema.sql).
 
-The [Technical Documentation](Technical-Documentation) explains how the Admin and Client applications share runtime state in one Python process, persist structured data in SQLite and deliver filtered player updates over WebSockets.
+## Source repository and publishing notes
 
-- Use one application process per storage directory.
-- Back up the entire storage directory, including the database and uploaded media, plus configuration, with the application stopped.
-- Consult [SQLite Migration](SQLite-Migration) for schema upgrades and rollback limitations.
-- Consult the [Database Schema](https://github.com/dajomas/scrying-glass/blob/HEAD/docs/Database-Schema.sql) for table and relationship details.
+- [Scrying Glass repository](https://github.com/dajomas/scrying-glass).
+- [Development-branch README](https://github.com/dajomas/scrying-glass/blob/features/development/README.md).
+- [Development-branch documentation directory](https://github.com/dajomas/scrying-glass/tree/features/development/docs).
 
-## Source repository
+The six core Markdown guides use wiki-relative links. The remaining nine Markdown guides and SQL reference use development-branch repository links. These branch links follow later commits; the baseline above identifies the snapshot reviewed for this index. Updated repository documentation must be committed to that branch before its links show those revisions. Existing wiki guide contents must be updated separately; changing Home does not replace them.
 
-- [Scrying Glass repository](https://github.com/dajomas/scrying-glass)
-- [Project README](https://github.com/dajomas/scrying-glass#readme)
-- [Source documentation directory](https://github.com/dajomas/scrying-glass/tree/HEAD/docs)
-
-This wiki index uses wiki-relative links for the five Markdown guides. Publish those files as wiki pages with the names `User-Guide`, `User-Management`, `Systemd-Deployment`, `SQLite-Migration` and `Technical-Documentation`. The README and SQL schema links point to the source repository. Repository links follow its default branch; use revision-specific links when documenting a different deployment revision.
+To publish the additional Markdown guides in the wiki, copy each file to the wiki root with its existing filename and replace its repository URL above with the extensionless wiki page name (for example, `Encounter-Features`). Keep the SQL reference linked to the source repository unless a separate readable wiki reference page is created.
